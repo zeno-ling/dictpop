@@ -70,6 +70,69 @@ pub mod translate {
     }
 }
 
+/// 与 niri dictpop-rules.kdl 的锚点网格保持一致（7x7）
+pub mod anchor {
+    pub const XS: [f32; 7] = [10.0, 240.0, 470.0, 700.0, 930.0, 1160.0, 1376.0];
+    pub const YS: [f32; 7] = [10.0, 170.0, 330.0, 490.0, 650.0, 810.0, 926.0];
+
+    /// 光标逻辑坐标 → 最近的锚点标题（dictpop@r{r}c{c}）
+    pub fn title_for(px: f32, py: f32) -> String {
+        // 期望气泡左上角在光标左下方一点
+        let (tx, ty) = (px - 14.0, py - 18.0);
+        let (mut bi, mut bj) = (0usize, 0usize);
+        let (mut bd, mut be) = (f32::MAX, f32::MAX);
+        for (i, x) in XS.iter().enumerate() {
+            let d = (x - tx).abs();
+            if d < bd {
+                bd = d;
+                bi = i;
+            }
+        }
+        for (j, y) in YS.iter().enumerate() {
+            let d = (y - ty).abs();
+            if d < be {
+                be = d;
+                bj = j;
+            }
+        }
+        format!("dictpop@r{}c{}", bj, bi)
+    }
+}
+
+pub mod cursor {
+    use std::process::Command;
+
+    /// 光标位置（逻辑坐标）+ 屏幕逻辑尺寸，供气泡定位
+    pub fn pointer_logical() -> Option<(f32, f32, f32, f32)> {
+        let out = Command::new("xdotool").arg("getmouselocation").output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout);
+        let mut x = None;
+        let mut y = None;
+        for token in s.split_whitespace() {
+            if let Some(v) = token.strip_prefix("x:") {
+                x = v.parse::<f32>().ok();
+            }
+            if let Some(v) = token.strip_prefix("y:") {
+                y = v.parse::<f32>().ok();
+            }
+        }
+        let (px, py) = (x?, y?);
+
+        // niri 输出 scale：XWayland 报物理像素，逻辑 = 物理 / scale
+        let out = Command::new("niri").arg("msg").arg("--json").arg("outputs").output().ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let scale = v
+            .as_object()?
+            .values()
+            .next()?
+            .get("logical")?
+            .get("scale")?
+            .as_f64()? as f32;
+        let (lx, ly) = (px / scale, py / scale);
+        Some((lx, ly, lx, ly))
+    }
+}
+
 pub mod selection {
     use std::process::Command;
 
@@ -91,6 +154,8 @@ pub mod config {
 
     #[derive(Debug, Clone)]
     pub struct Config {
+        /// "hotkey"：划选后按热键才翻译；"auto"：划选即翻译
+        pub mode: String,
         pub min_len: usize,
         pub hide_after_sec: u64,
         pub max_len: usize,
@@ -98,7 +163,7 @@ pub mod config {
 
     impl Default for Config {
         fn default() -> Self {
-            Self { min_len: 2, hide_after_sec: 8, max_len: 2000 }
+            Self { mode: "hotkey".into(), min_len: 1, hide_after_sec: 8, max_len: 2000 }
         }
     }
 
@@ -114,7 +179,8 @@ pub mod config {
                 return Self::default();
             };
             Self {
-                min_len: v.get("min_len").and_then(|x| x.as_u64()).unwrap_or(2) as usize,
+                mode: v.get("mode").and_then(|x| x.as_str()).unwrap_or("hotkey").to_string(),
+                min_len: v.get("min_len").and_then(|x| x.as_u64()).unwrap_or(1) as usize,
                 hide_after_sec: v.get("hide_after_sec").and_then(|x| x.as_u64()).unwrap_or(8),
                 max_len: v.get("max_len").and_then(|x| x.as_u64()).unwrap_or(2000) as usize,
             }
@@ -129,7 +195,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 enum Msg {
-    Selection(String),
+    Trigger { text: String, pos: Option<(f32, f32)> },
     Translated(Result<translate::Translation, String>),
     Tick,
 }
@@ -182,15 +248,19 @@ impl App for DictPopApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if !self.theme_set {
             let mut t = Theme::dark();
-            t.background = Color::hex(0x1c1b18ee);
-            t.surface = Color::hex(0x24231fee);
+            t.background = Color::hex(0x1e1d1af5);
+            t.surface = Color::hex(0x24231ff5);
+            t.muted = Color::hex(0x302e2a);
+            t.border = Color::hex(0x3a3833);
+            t.accent = Color::hex(0xd98a5f);
             ui.set_themes(
                 {
                     let mut l = Theme::light();
-                    l.background = Color::hex(0xf7f6f1f2);
-                    l.surface = Color::hex(0xfdfcfaf2);
+                    l.background = Color::hex(0xf8f6f0f8);
+                    l.surface = Color::hex(0xfdfcf8f8);
+                    l.muted = Color::hex(0xecebe3);
+                    l.border = Color::hex(0xdedccf);
                     l.accent = Color::hex(0xb4551e);
-                    l.success = Color::hex(0x2e7d43);
                     l
                 },
                 t,
@@ -198,13 +268,12 @@ impl App for DictPopApp {
             self.theme_set = true;
         }
 
-        // 自动隐藏：给 update() 发 Tick 由它关窗
         if let Some(at) = self.shown_at {
             if at.elapsed() > Duration::from_secs(self.cfg.hide_after_sec) {
                 let _ = self.tx.send(Msg::Tick);
             }
         }
-        ui.request_repaint_after(Duration::from_millis(800));
+        ui.request_repaint_after(Duration::from_millis(600));
 
         if ui.key_pressed(Key::Escape) {
             let _ = self.tx.send(Msg::Tick);
@@ -212,71 +281,70 @@ impl App for DictPopApp {
         }
 
         let Some(b) = &self.bubble else { return };
+        let theme = ui.theme();
 
-        ui.column().p(14).gap(8).fill().children(|ui| {
-            ui.row().gap(8).children(|ui| {
-                ui.badge(match &b.result {
-                    Ok(t) => format!(
-                        "{} · {} → {}",
-                        t.engine,
-                        t.src_lang,
-                        translate::target_for(&b.original)
-                    ),
+        ui.column().p(10).gap(6).fill().children(|ui| {
+            // 状态行：引擎·方向 + 关闭
+            ui.row().gap(6).children(|ui| {
+                ui.text(match &b.result {
+                    Ok(t) => format!("{} · {}→{}", t.engine, t.src_lang, translate::target_for(&b.original)),
                     Err(_) => "翻译失败".to_string(),
                 })
-                .tone(match &b.result {
-                    Ok(_) => cpui::Tone::Accent,
-                    Err(_) => cpui::Tone::Danger,
-                });
+                .muted()
+                .text_sm();
                 ui.spacer();
                 if let Ok(t) = &b.result {
-                    let copy = ui.button("复制").ghost().small().icon(cpui::IconName::Copy);
-                    if copy.clicked() {
+                    if ui.button("").icon(cpui::IconName::Copy).ghost().icon_only().clicked() {
                         ui.copy_text(&t.text);
                     }
                 }
-                let close = ui.button("关闭").ghost().small().icon(cpui::IconName::Close);
-                if close.clicked() {
+                if ui.button("").icon(cpui::IconName::Close).ghost().icon_only().clicked() {
                     let _ = self.tx.send(Msg::Tick);
                 }
             });
 
-            ui.scroll().fill().children(|ui| {
-                ui.text(&b.original).muted().text_sm();
-                ui.separator();
-                match &b.result {
-                    Ok(t) => {
-                        ui.text(&t.text).selectable();
-                    }
-                    Err(e) => {
-                        ui.text(e).text_color(cpui::Color::hex(0xd96d5c));
-                    }
+            match &b.result {
+                Ok(t) => {
+                    // 译文为主
+                    ui.text(&t.text).selectable();
+                    // 原文一行弱化
+                    ui.text(&b.original).muted().text_sm();
                 }
-            });
+                Err(e) => {
+                    ui.text(e).text_color(theme.warning).text_sm();
+                    ui.text(&b.original).muted().text_sm();
+                }
+            }
         });
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
-        // 启动后台：划选监听线程
+        // 启动后台：信号/划选监听线程
         if !self.started {
             self.started = true;
             let tx = self.tx.clone();
             let waker = app.waker();
             let cfg = self.cfg.clone();
             std::thread::spawn(move || {
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                signal_hook::flag::register(signal_hook::consts::signal::SIGUSR1, flag.clone()).ok();
                 let mut last = String::new();
                 loop {
-                    std::thread::sleep(Duration::from_millis(250));
-                    let Some(text) = selection::primary() else { continue };
-                    let text: String = text.chars().take(cfg.max_len).collect();
-                    if text.chars().count() < cfg.min_len || text == last {
-                        continue;
+                    std::thread::sleep(Duration::from_millis(150));
+                    let hotkey = flag.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    let text = selection::primary().unwrap_or_default();
+                    let text: String = text.trim().chars().take(cfg.max_len).collect();
+                    let changed = !text.is_empty() && text != last;
+                    if cfg.mode == "auto" && changed && text.chars().count() >= cfg.min_len {
+                        last = text.clone();
+                        if tx.send(Msg::Trigger { text, pos: None }).is_err() { break; }
+                        waker.wake();
+                    } else if hotkey && text.chars().count() >= cfg.min_len {
+                        // 热键模式不去重：同一段文字再次按键也要重新弹出
+                        last = text.clone();
+                        if tx.send(Msg::Trigger { text, pos: None }).is_err() { break; }
+                        waker.wake();
                     }
-                    last = text.clone();
-                    if tx.send(Msg::Selection(text)).is_err() {
-                        break;
-                    }
-                    waker.wake();
                 }
             });
         }
@@ -284,11 +352,29 @@ impl App for DictPopApp {
         let mut close = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Selection(text) => {
-                    self.last_sel = text.clone();
+                Msg::Trigger { text, pos } => {
+                    // 关掉旧泡，按光标位置重新开一个
+                    if app.windows().iter().any(|w| *w == Window::named("bubble")) {
+                        app.close_window(Window::named("bubble"));
+                    }
                     self.bubble = Some(Bubble { original: text.clone(), result: Err("翻译中…".into()) });
                     self.shown_at = Some(Instant::now());
-                    Self::open_bubble(app);
+                    // 用锚点标题让 niri 规则把气泡放到光标附近
+                    let title = if pos.is_none() {
+                        match cursor::pointer_logical() {
+                            Some((lx, ly, _, _)) => anchor::title_for(lx, ly),
+                            None => "dictpop".to_string(),
+                        }
+                    } else {
+                        "dictpop".to_string()
+                    };
+                    app.open_window(
+                        Window::named("bubble"),
+                        Options::new(title)
+                            .size(320, 140)
+                            .decorations(false)
+                            .app_id("dev.zeno.dictpop"),
+                    );
                     let tx = self.tx.clone();
                     let waker = app.waker();
                     std::thread::spawn(move || {
@@ -313,8 +399,6 @@ impl App for DictPopApp {
                 app.close_window(Window::named("bubble"));
             }
         }
-        // 没有窗口也保持运行（后台监听）
-        let _ = &self.last_sel;
     }
 }
 
