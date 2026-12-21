@@ -1,0 +1,10 @@
+[package]
+name = "dictpop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cpui = "0.4.3"
+reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"] }
+serde_json = "1.0.157"
+urlencoding = "2.1.3"
